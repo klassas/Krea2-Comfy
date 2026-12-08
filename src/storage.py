@@ -168,6 +168,19 @@ def _download_lora_from_url(url: str, dest_dir: str) -> str:
     return name
 
 
+def download_identity_lora(dest_dir: str) -> str | None:
+    """Fetch the Identity Edit V2 LoRA (config.IDENTITY_LORA_URL).
+    Returns the local filename, or None when disabled/failed —
+    reference jobs then error clearly, text jobs are unaffected."""
+    if not config.IDENTITY_LORA_URL:
+        return None
+    try:
+        return _download_lora_from_url(config.IDENTITY_LORA_URL, dest_dir)
+    except Exception:
+        logger.exception("Identity LoRA download failed; reference mode disabled")
+        return None
+
+
 def download_extra_loras(dest_dir: str) -> list:
     """Fetch every configured extra LoRA (config.EXTRA_LORAS /
     config.EXTRA_LORA_URLS) into dest_dir (ComfyUI's models/loras).

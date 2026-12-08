@@ -36,7 +36,19 @@ never a second encode — because Turbo is cfg-distilled: at cfg 1 an
 encoded negative prompt has no effect, and the template zeroes it
 instead. `negative_prompt` is therefore accepted by the validator (the
 app sends one for every image model) but has no node to go to.
+
+Reference mode (aki, 2026-12-08) follows the Krea 2 Identity Edit V2
+author wiring: LoadImage feeds VAEEncode and Krea2EditGroundedEncode,
+the Identity LoRA (strength 1.0) sits on the model branch, and
+Krea2EditModelPatch wraps that model with the pixel path
+(vae + source_image + target_latent) so mismatched aspect ratios use
+the training-matched fit geometry. Author recipe: Turbo, 8 steps,
+CFG 1, ref_boost 2, grounding_px 768, placement beside for free
+restaging (config.IDENTITY_*).
 """
+
+from src import config
+
 
 # Model files, as laid out in Comfy-Org/Krea-2 (the Model Cache snapshot
 # is symlinked into these exact category dirs by model_link.py). The
@@ -62,12 +74,15 @@ def build_workflow(
     scheduler: str = "simple",
     filename_prefix: str = "krea2/job",
     extra_loras: list | None = None,
+    ref_image: str | None = None,
+    identity_lora_name: str | None = None,
 ) -> dict:
     """Returns the API-format graph: {node_id: {"class_type", "inputs"}}.
 
-    Text-to-image only — Krea 2's open weights have no reference-image
-    input. negative_prompt is accepted for signature parity with the
-    Qwen worker and intentionally unused (see the module docstring).
+    With ref_image (a filename already in ComfyUI's input dir) the
+    graph switches to the Identity Edit V2 reference route.
+    negative_prompt is accepted for signature parity with the Qwen
+    worker and intentionally unused (see the module docstring).
     """
     nodes: dict[str, dict] = {
         "unet_loader": {
@@ -98,6 +113,43 @@ def build_workflow(
         }
         model_ref = [node_id, 0]
 
+    if ref_image:
+        nodes["ref_load"] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": ref_image},
+        }
+        nodes["ref_encode"] = {
+            "class_type": "VAEEncode",
+            "inputs": {
+                "pixels": ["ref_load", 0],
+                "vae": ["vae_loader", 0],
+            },
+        }
+        nodes["identity_lora"] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": model_ref,
+                "lora_name": identity_lora_name or config.IDENTITY_LORA_NAME,
+                "strength_model": 1.0,
+            },
+        }
+        nodes["edit_patch"] = {
+            "class_type": "Krea2EditModelPatch",
+            "inputs": {
+                "model": ["identity_lora", 0],
+                "source_latent": ["ref_encode", 0],
+                "ref_boost": config.IDENTITY_REF_BOOST,
+                "ref_boost_a": 1.0,
+                "fit_mode": "fit",
+                "vae": ["vae_loader", 0],
+                "source_image": ["ref_load", 0],
+                "target_latent": ["empty_latent", 0],
+                "ref_position": config.IDENTITY_REF_POSITION,
+                "ref_position_a": "aligned (trained)",
+            },
+        }
+        model_ref = ["edit_patch", 0]
+
     nodes.update({
         "clip_loader": {
             "class_type": "CLIPLoader",
@@ -107,10 +159,22 @@ def build_workflow(
             "class_type": "VAELoader",
             "inputs": {"vae_name": VAE_NAME},
         },
-        "encode": {
-            "class_type": "CLIPTextEncode",
-            "inputs": {"clip": ["clip_loader", 0], "text": prompt},
-        },
+        "encode": (
+            {
+                "class_type": "Krea2EditGroundedEncode",
+                "inputs": {
+                    "clip": ["clip_loader", 0],
+                    "prompt": prompt,
+                    "image": ["ref_load", 0],
+                    "grounding_px": config.IDENTITY_GROUNDING_PX,
+                },
+            }
+            if ref_image
+            else {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"clip": ["clip_loader", 0], "text": prompt},
+            }
+        ),
         # The template's negative: the positive conditioning zeroed
         # out, not an encoded negative prompt.
         "zero_out": {

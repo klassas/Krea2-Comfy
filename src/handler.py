@@ -8,11 +8,12 @@ this handler owns is the RunPod job contract: validating input
 (src/validator.py), building the node graph (src/workflow.py), running
 it, and uploading the resulting PNG (src/storage.py).
 
-Text-to-image only — Krea 2's open weights have no reference-image
-input, so unlike the Qwen worker there is no edit mode and nothing to
-fetch before queueing the graph.
+Text jobs follow the official Krea 2 Turbo graph. Reference jobs
+(one ref_images entry) switch to the community Krea 2 Identity Edit
+V2 route (aki, 2026-12-08); its LoRA is fetched at boot, best-effort.
 """
 
+import base64
 import logging
 import os
 import subprocess
@@ -28,7 +29,7 @@ from src import config, watchdog
 from src.comfy_client import ComfyClient, ComfyError, new_client_id
 from src.errors import InferenceError, ValidationError, format_error
 from src.model_link import ModelLinkError, link_model_cache
-from src.storage import download_extra_loras, upload_image
+from src.storage import download_extra_loras, download_identity_lora, upload_image
 from src.validator import validate_input
 from src.workflow import CLIP_NAME, OUTPUT_NODE_ID, UNET_NAME, VAE_NAME, build_workflow
 
@@ -43,6 +44,9 @@ _COMFY_ERROR: Exception | None = None
 # Extra LoRA filenames fetched at boot (one entry per slot, None when a
 # slot is not configured). Filled by _boot_comfy_bg.
 _EXTRA_LORA_NAMES: list = [None, None, None]
+# Identity Edit V2 LoRA filename fetched at boot (None when the
+# download failed or reference mode is disabled in config).
+_IDENTITY_LORA_NAME: str | None = None
 _comfy_process: subprocess.Popen | None = None
 _client = ComfyClient(host=config.COMFY_HOST, port=config.COMFY_PORT)
 
@@ -109,7 +113,7 @@ def _boot_comfy_bg() -> None:
     ComfyUI, and wait for its HTTP server to answer. Runs on a background
     thread so request validation can overlap the boot, same pattern as the
     Qwen-Image worker."""
-    global _COMFY_ERROR, _comfy_process, _EXTRA_LORA_NAMES
+    global _COMFY_ERROR, _comfy_process, _EXTRA_LORA_NAMES, _IDENTITY_LORA_NAME
     try:
         logger.info("Linking Model Cache snapshot into ComfyUI models/...")
         snapshot_root = link_model_cache(os.path.join(config.COMFY_DIR, "models"))
@@ -123,6 +127,11 @@ def _boot_comfy_bg() -> None:
         )
         if any(_EXTRA_LORA_NAMES):
             logger.info("Extra LoRAs ready: %s", _EXTRA_LORA_NAMES)
+        _IDENTITY_LORA_NAME = download_identity_lora(
+            os.path.join(config.COMFY_DIR, "models", "loras")
+        )
+        if _IDENTITY_LORA_NAME:
+            logger.info("Identity Edit LoRA ready: %s", _IDENTITY_LORA_NAME)
 
         logger.info("Starting ComfyUI subprocess in %s", config.COMFY_DIR)
         comfy_args = [
@@ -220,6 +229,19 @@ def _run_job(job_id: str, params: dict) -> dict:
         for i in range(3)
     ]
 
+    ref_file = None
+    if params["mode"] == "ref":
+        if not _IDENTITY_LORA_NAME:
+            raise InferenceError(
+                "Identity Edit LoRA is not available on this worker "
+                "(boot download failed or IDENTITY_LORA_URL is empty)."
+            )
+        input_dir = os.path.join(config.COMFY_DIR, "input")
+        os.makedirs(input_dir, exist_ok=True)
+        ref_file = f"krea2_ref_{job_id}.jpg"
+        with open(os.path.join(input_dir, ref_file), "wb") as f:
+            f.write(base64.b64decode(params["ref_images"][0].split(",", 1)[-1]))
+
     workflow = build_workflow(
         prompt=params["prompt"],
         negative_prompt=params["negative_prompt"],
@@ -232,6 +254,8 @@ def _run_job(job_id: str, params: dict) -> dict:
         scheduler=params["scheduler"],
         filename_prefix=f"krea2/{job_id}",
         extra_loras=extra_loras,
+        ref_image=ref_file,
+        identity_lora_name=_IDENTITY_LORA_NAME,
     )
 
     client_id = new_client_id()
@@ -242,6 +266,12 @@ def _run_job(job_id: str, params: dict) -> dict:
         image_bytes = _client.fetch_output(prompt_id, OUTPUT_NODE_ID)
     except ComfyError as e:
         raise InferenceError(str(e))
+    finally:
+        if ref_file:
+            try:
+                os.remove(os.path.join(config.COMFY_DIR, "input", ref_file))
+            except OSError:
+                pass
     timings["inference_s"] = round(time.perf_counter() - t0, 3)
 
     t0 = time.perf_counter()
@@ -275,6 +305,7 @@ def _run_job(job_id: str, params: dict) -> dict:
         "cfg_scale": params["cfg_scale"],
         "model": config.model_tag(),
         "ignored_params": params["ignored_params"],
+        "identity_lora": _IDENTITY_LORA_NAME if params["mode"] == "ref" else None,
         "loras": [
             {"name": _EXTRA_LORA_NAMES[i], "strength": params[lora_keys[i]]}
             if _EXTRA_LORA_NAMES[i] else {"name": None, "strength": 0}
@@ -296,6 +327,7 @@ def handler(job: dict) -> dict:
     """RunPod serverless handler.
 
     Text-to-image: {"input": {"prompt": "..."}}
+    Reference:     {"input": {"prompt": "...", "ref_images": [{"base64": "..."}]}}
     Health:        {"input": {"op": "health"}}  (SERVE_MODE=api / Pod deploy path)
     """
     job_id = job.get("id", "unknown")

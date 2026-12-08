@@ -6,11 +6,10 @@ sampler_name / scheduler / seed, plus a `workflow` object this worker
 accepts and ignores — it builds the graph itself in src/workflow.py,
 same contract as the Qwen and MiniMax-H3 workers.
 
-Krea 2's open weights are text-to-image only, so the image fields the
-app can send for other image models (image_url / image_base64 /
-ref_images) are accepted and dropped, recorded in `ignored_params` —
-never silently, never an error, so the app's shared image-model request
-shape works against this endpoint unchanged.
+Reference mode (aki, 2026-12-08): `ref_images` with one
+{"base64": data URL} entry (or a single `image_base64`) switches the
+job to the community Krea 2 Identity Edit V2 route; `image_url` is
+accepted and dropped.
 """
 
 from src import config
@@ -50,6 +49,25 @@ def validate_input(inp: dict) -> dict:
         raise ValidationError(
             f"negative_prompt exceeds max length ({config.MAX_PROMPT_LENGTH} chars).",
         )
+
+    ref_images = []
+    raw_refs = inp.get("ref_images")
+    if raw_refs is not None:
+        if not isinstance(raw_refs, list) or len(raw_refs) > 1:
+            raise ValidationError(
+                "ref_images must be a list with at most 1 image.",
+            )
+        for entry in raw_refs:
+            data = entry.get("base64") if isinstance(entry, dict) else entry
+            if not isinstance(data, str) or not data:
+                raise ValidationError(
+                    "each ref_images entry must carry a base64 image.",
+                )
+            ref_images.append(data)
+    if not ref_images and isinstance(inp.get("image_base64"), str) \
+            and inp["image_base64"]:
+        ref_images = [inp["image_base64"]]
+    ref_mode = bool(ref_images)
 
     steps = inp.get("steps", config.DEFAULT_STEPS)
     if not isinstance(steps, int) or isinstance(steps, bool) \
@@ -139,7 +157,8 @@ def validate_input(inp: dict) -> dict:
     ignored = [p for p in config.IGNORED_PARAMS if p in inp]
 
     return {
-        "mode": "t2i",
+        "mode": "ref" if ref_mode else "t2i",
+        "ref_images": ref_images,
         "prompt": prompt,
         "negative_prompt": negative_prompt,
         "steps": steps,

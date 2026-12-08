@@ -112,9 +112,37 @@ EXTRA_LORA_URLS = [EXTRA_LORA_URL, EXTRA_LORA_URL_2, EXTRA_LORA_URL_3]
 # Fields the app sends that this worker accepts and drops: `workflow` is
 # the placeholder asset the app still ships for its image models — this
 # worker builds its graph in code (src/workflow.py), same as the Qwen
-# worker. The image fields are dropped because Krea 2's open weights are
-# text-to-image only: there is no reference-image input to feed them to.
-IGNORED_PARAMS = ("workflow", "image_url", "image_base64", "ref_images")
+# worker. `image_url` is dropped because reference images arrive as
+# base64 in `ref_images` (or a single `image_base64`).
+IGNORED_PARAMS = ("workflow", "image_url")
+
+# -- Identity Edit V2 (I2I, aki 2026-12-08) ─────────────────────────────
+# Krea 2's open weights are text-to-image only; one-reference identity
+# restaging comes from the community Krea 2 Identity Edit V2 LoRA
+# (conradlocke) plus the ComfyUI-Krea2Edit nodes the Dockerfile
+# installs. Only the Identity LoRA is bundled — not General Edit V2
+# (aki's choice, 2026-12-08). The r64 file is the author's low-VRAM
+# rank-reduced version (about 0.46 GB, near-identical quality).
+# Weights are fetched at boot, best-effort: a failed download disables
+# reference jobs with a clear error and leaves text jobs unaffected.
+# IDENTITY_LORA_URL="" disables reference mode.
+IDENTITY_LORA_NAME = os.getenv(
+    "IDENTITY_LORA_NAME", "krea2_identity_edit_v2_r64.safetensors"
+)
+IDENTITY_LORA_URL = os.getenv(
+    "IDENTITY_LORA_URL",
+    "https://huggingface.co/conradlocke/krea2-identity-edit/resolve/main/"
+    "krea2_identity_edit_v2_r64.safetensors",
+)
+# Author recipe for restaging one person: Turbo, 8 steps, CFG 1,
+# ref_boost 2, grounding_px 768, placement beside or aligned. Beside
+# frees the layout so pose/scene can change; aligned pins the output
+# layout to the reference.
+IDENTITY_REF_BOOST = float(os.getenv("IDENTITY_REF_BOOST", "2.0"))
+IDENTITY_GROUNDING_PX = int(os.getenv("IDENTITY_GROUNDING_PX", "768"))
+IDENTITY_REF_POSITION = os.getenv(
+    "IDENTITY_REF_POSITION", "beside (right of target)"
+)
 
 # -- S3 / object storage ──────────────────────────────────────────────────────
 S3_ENDPOINT = os.getenv("S3_ENDPOINT", "")

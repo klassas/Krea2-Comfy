@@ -57,6 +57,16 @@ RUN python -m pip install --no-cache-dir --timeout 300 --retries 5 \
 print(f'torch={torch.__version__} cuda={torch.version.cuda} torchaudio={torchaudio.__version__} torchvision={torchvision.__version__}'); \
 assert torch.version.cuda and torch.version.cuda.startswith('13'), torch.version.cuda"
 
+# ComfyUI-Krea2Edit custom nodes (Identity Edit V2 reference mode,
+# aki 2026-12-08), pinned to the V2 commit verified against
+# src/workflow.py's graph. No extra Python dependencies.
+ARG KREA2EDIT_COMMIT=13ef60f20828949becada815d3cbc371eb5ccaab
+RUN git clone https://github.com/lbouaraba/comfyui-krea2edit.git \
+        ${COMFY_DIR}/custom_nodes/comfyui-krea2edit && \
+    git -C ${COMFY_DIR}/custom_nodes/comfyui-krea2edit \
+        checkout ${KREA2EDIT_COMMIT} && \
+    test -f ${COMFY_DIR}/custom_nodes/comfyui-krea2edit/__init__.py
+
 # This worker's own deps (runpod, requests, websocket-client for
 # src/comfy_client.py, boto3 for src/storage.py) — separate from whatever
 # comfy-cli installed into the same environment for ComfyUI itself.
@@ -92,8 +102,24 @@ wf = build_workflow(prompt='lora', extra_loras=[('a.safetensors', 0.8), None, ('
 assert wf['lora_extra']['inputs']['model'] == ['unet_loader', 0], wf['lora_extra']; \
 assert wf['sampler']['inputs']['model'] == ['lora_extra_3', 0], wf['sampler']; \
 assert 'lora_extra_2' not in wf, wf.keys(); \
-p = validate_input({'prompt': 'x', 'workflow': {'1': {}}, 'image_base64': 'AAAA'}); \
-assert p['mode'] == 't2i' and p['ignored_params'] == ['workflow', 'image_base64'], p; \
+p = validate_input({'prompt': 'x', 'workflow': {'1': {}}}); \
+assert p['mode'] == 't2i' and p['ignored_params'] == ['workflow'], p; \
+p = validate_input({'prompt': 'x', 'ref_images': [{'base64': 'AAAA'}]}); \
+assert p['mode'] == 'ref' and len(p['ref_images']) == 1, p; \
+wf = build_workflow(prompt='ref', ref_image='ref.jpg', identity_lora_name='id.safetensors'); \
+assert wf['identity_lora']['inputs']['lora_name'] == 'id.safetensors', wf['identity_lora']; \
+assert wf['identity_lora']['inputs']['strength_model'] == 1.0, wf['identity_lora']; \
+assert wf['edit_patch']['class_type'] == 'Krea2EditModelPatch', wf['edit_patch']; \
+assert wf['edit_patch']['inputs']['model'] == ['identity_lora', 0], wf['edit_patch']; \
+assert wf['edit_patch']['inputs']['source_latent'] == ['ref_encode', 0], wf['edit_patch']; \
+assert wf['edit_patch']['inputs']['source_image'] == ['ref_load', 0], wf['edit_patch']; \
+assert wf['edit_patch']['inputs']['target_latent'] == ['empty_latent', 0], wf['edit_patch']; \
+assert wf['edit_patch']['inputs']['ref_boost'] == 2.0, wf['edit_patch']; \
+assert wf['edit_patch']['inputs']['ref_position'] == 'beside (right of target)', wf['edit_patch']; \
+assert wf['encode']['class_type'] == 'Krea2EditGroundedEncode', wf['encode']; \
+assert wf['encode']['inputs']['image'] == ['ref_load', 0], wf['encode']; \
+assert wf['encode']['inputs']['grounding_px'] == 768, wf['encode']; \
+assert wf['sampler']['inputs']['model'] == ['edit_patch', 0], wf['sampler']; \
 assert p['steps'] == 8 and p['cfg_scale'] == 1.0, p; \
 assert p['lora_strength'] == 0.5 and p['lora_strength_2'] == 0.5, p; \
 print(f'All imports OK (tag={MODEL_TAG} model={model_tag()} repo={HF_REPO} comfy_dir={COMFY_DIR})')"
